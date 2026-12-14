@@ -7,6 +7,13 @@
 #define OLED_SDA_PIN GPIO_PIN_7
 #define OLED_I2C_WRITE_ADDRESS 0x78U /* 7-bit address 0x3C + write bit */
 #define DISPLAY_MODE_INTERVAL_MS 8000U
+#define FRAME_INTERVAL_MS 40U
+#define JUMP_BUFFER_FRAMES 3U
+#define LANDING_FRAMES 2U
+#define COIN_SPARK_FRAMES 5U
+#define REWARD_FRAMES 15U
+#define CRITICAL_POINTS 8U
+#define SCORE_LIMIT 9999U
 
 /* LED1 means the OLED acknowledged; LED4 means an I2C failure. */
 #define LED_OK_PIN GPIO_PIN_0
@@ -25,9 +32,11 @@ static int16_t coin_x;
 static int16_t jump_y;
 static int16_t jump_velocity;
 static uint16_t score;
+static uint16_t best_score;
 static uint16_t obstacles_cleared;
 static uint8_t coin_active;
 static uint8_t coin_multiplier;
+static uint8_t game_started;
 static uint8_t game_over;
 static uint8_t game_paused;
 static uint8_t duck_pose;
@@ -35,6 +44,12 @@ static uint8_t last_jump;
 static uint8_t last_restart;
 static uint8_t last_pause;
 static uint8_t pause_cooldown;
+static uint8_t jump_buffer;
+static uint8_t run_tick;
+static uint8_t landing_frames;
+static uint8_t reward_frames;
+static uint8_t reward_points;
+static int16_t coin_spark_x;
 static volatile uint32_t uptime_ms;
 
 void SysTick_Handler(void)
@@ -214,7 +229,7 @@ static uint8_t oled_show_image(void)
                 if (framebuffer[(uint16_t)page * 128U + probe] !=
                     displayed_framebuffer[(uint16_t)page * 128U + probe]) {
                     last = probe;
-                } else if (probe - last > 8U) {
+                } else if (probe > last + 8U) {
                     break;
                 }
             }
@@ -248,50 +263,190 @@ static void rectangle(int16_t x, int16_t y, uint8_t width, uint8_t height)
     }
 }
 
-static void draw_digit(uint8_t digit, int16_t x)
+static void draw_columns(const uint8_t *columns, uint8_t width, uint8_t height,
+                         int16_t x, int16_t y, uint8_t scale)
 {
-    static const uint8_t glyphs[10][3] = {
+    uint8_t col, row;
+    for (col = 0U; col < width; ++col) {
+        for (row = 0U; row < height; ++row) {
+            if ((columns[col] & (1U << row)) != 0U) {
+                rectangle(x + col * scale, y + row * scale, scale, scale);
+            }
+        }
+    }
+}
+
+static void draw_glyph(char glyph, int16_t x, int16_t y)
+{
+    static const uint8_t digits[10][3] = {
         {0x1FU,0x11U,0x1FU}, {0x00U,0x1FU,0x00U},
         {0x1DU,0x15U,0x17U}, {0x15U,0x15U,0x1FU},
         {0x07U,0x04U,0x1FU}, {0x17U,0x15U,0x1DU},
         {0x1FU,0x15U,0x1DU}, {0x01U,0x01U,0x1FU},
         {0x1FU,0x15U,0x1FU}, {0x17U,0x15U,0x1FU}
     };
-    uint8_t col, row;
-    for (col = 0U; col < 3U; ++col) {
-        for (row = 0U; row < 5U; ++row) {
-            if ((glyphs[digit][col] & (1U << row)) != 0U) {
-                pixel(x + col, 2 + row);
-            }
+    static const char symbols[] = "ABCDEIKMNORSTUVXY+";
+    static const uint8_t letters[18][3] = {
+        {30, 5, 30}, {31, 21, 10}, {14, 17, 17}, {31, 17, 14}, {31, 21, 17}, {17, 31, 17}, {31, 4, 27}, {31, 6, 31}, {31, 14, 31}, {31, 17, 31}, {31, 5, 26}, {22, 21, 13}, {1, 31, 1}, {31, 16, 31}, {15, 16, 15}, {27, 4, 27}, {3, 28, 3}, {4, 14, 4}
+    };
+    const uint8_t *columns;
+
+    if ((glyph >= '0') && (glyph <= '9')) {
+        columns = digits[glyph - '0'];
+    } else {
+        const char *symbol = strchr(symbols, glyph);
+        if (symbol == NULL) {
+            return;
         }
+        columns = letters[symbol - symbols];
+    }
+    draw_columns(columns, 3U, 5U, x, y, 1U);
+}
+
+static void draw_text(const char *text, int16_t x, int16_t y)
+{
+    while (*text != '\0') {
+        draw_glyph(*text++, x, y);
+        x += 4;
+    }
+}
+
+static void draw_title(const char *text, int16_t y)
+{
+    static const char symbols[] = "DEINORUV";
+    static const uint8_t letters[8][5] = {
+        {127, 65, 65, 65, 62},
+        {127, 73, 73, 73, 65},
+        {65, 65, 127, 65, 65},
+        {127, 6, 8, 48, 127},
+        {62, 65, 65, 65, 62},
+        {127, 9, 25, 41, 70},
+        {63, 64, 64, 64, 63},
+        {31, 32, 64, 32, 31}
+    };
+    int16_t x = (128 - (12 * (int16_t)strlen(text) - 2)) / 2;
+
+    while (*text != '\0') {
+        const char *symbol = strchr(symbols, *text++);
+        if (symbol != NULL) {
+            draw_columns(letters[symbol - symbols], 5U, 7U, x, y, 2U);
+        }
+        x += 12;
+    }
+}
+
+static void draw_number(uint16_t number, int16_t x, int16_t y)
+{
+    int16_t offset;
+    for (offset = 15; offset >= 0; offset -= 5) {
+        draw_glyph((char)('0' + number % 10U), x + offset, y);
+        number /= 10U;
+    }
+}
+
+static void draw_dino(void)
+{
+    int16_t top = 18 - jump_y / 2;
+    uint8_t stride = (run_tick >> 1) & 1U;
+
+    if ((duck_pose != 0U) && (jump_y == 0)) {
+        rectangle(12, 25, 12U, 3U);
+        rectangle(19, 23, 6U, 3U);
+        rectangle(13 + stride, 28, 5U, 1U);
+        rectangle(5 + stride * 2, 27, 3U, 1U);
+        pixel(3 + stride * 2, 28);
+        return;
+    }
+
+    if (landing_frames != 0U) {
+        top += 2;
+    }
+    rectangle(13, top + 3, 7U, (landing_frames != 0U) ? 6U : 8U);
+    rectangle(17, top, 8U, 5U);
+    rectangle(10, top + 8, 4U, 2U);
+    /* Cut the eye out of the filled head in all standing and air poses. */
+    framebuffer[(uint16_t)((top + 1) / 8) * 128U + 22U] &=
+        (uint8_t)~(1U << ((top + 1) & 7));
+
+    if (jump_y > 0) {
+        if (jump_velocity > 0) {
+            rectangle(13, top + 10, 4U, 2U);
+            rectangle(19, top + 9, 3U, 2U);
+        } else {
+            rectangle(12, top + 10, 3U, 2U);
+            rectangle(20, top + 11, 2U, 2U);
+        }
+    } else if (landing_frames != 0U) {
+        rectangle(12, 27, 9U, 2U);
+        pixel(6, 27);
+        pixel(9, 28);
+    } else {
+        rectangle(13 + stride * 2, 27, 3U, 2U);
+        rectangle(20 - stride * 2, 26, 2U, 2U);
+    }
+}
+
+static void draw_coin_reward(void)
+{
+    uint8_t age;
+    if (reward_frames == 0U) {
+        return;
+    }
+    age = REWARD_FRAMES - reward_frames;
+    if (age < COIN_SPARK_FRAMES) {
+        int16_t radius = age + 2;
+        pixel(coin_spark_x - radius, 14);
+        pixel(coin_spark_x + radius, 14);
+        pixel(coin_spark_x, 14 - radius);
+        pixel(coin_spark_x, 14 + radius);
+        if (reward_points == CRITICAL_POINTS) {
+            pixel(coin_spark_x - radius, 14 - radius);
+            pixel(coin_spark_x + radius, 14 - radius);
+            pixel(coin_spark_x - radius, 14 + radius);
+            pixel(coin_spark_x + radius, 14 + radius);
+        }
+    }
+    if (reward_points == CRITICAL_POINTS) {
+        int16_t flare = (age < 4U) ? age : 3;
+        draw_text("CRIT +8", 50, 3);
+        rectangle(47, 1, 33U, 1U);
+        rectangle(47, 9, 33U, 1U);
+        rectangle(43 - flare, 5, 3U, 1U);
+        rectangle(81 + flare, 5, 3U, 1U);
+    } else if (reward_points > 1U) {
+        draw_text("COMBO X", 48, 3);
+        draw_glyph((char)('0' + reward_points), 76, 3);
     }
 }
 
 static void draw_game(void)
 {
-    uint16_t number = score;
-    uint8_t n;
-    int16_t top = 18 - jump_y / 2;
     memset(framebuffer, 0, sizeof(framebuffer));
-    rectangle(0, 29, 128U, 1U);
-    if ((duck_pose != 0U) && (jump_y == 0)) {
-        rectangle(12, 24, 13U, 5U);
-        pixel(22, 25);
-    } else {
-        rectangle(13, top + 3, 7U, 8U);
-        rectangle(17, top, 8U, 5U);
-        rectangle(10, top + 8, 4U, 2U);
-        rectangle(14, top + 11, 2U, 2U);
-        rectangle(19, top + 11, 2U, 2U);
-        pixel(22, top + 1);
+    if (game_started == 0U) {
+        draw_title("DINO RUN", 2);
+        draw_text("K4 START", 48, 21);
+        rectangle(0, 29, 128U, 1U);
+        draw_dino();
+        return;
     }
+    if (game_over != 0U) {
+        draw_title("RUN OVER", 1);
+        draw_text("SCORE", 7, 16);
+        draw_number(score, 32, 16);
+        draw_text("BEST", 70, 16);
+        draw_number(best_score, 91, 16);
+        draw_text("K3 RETRY", 48, 25);
+        return;
+    }
+    rectangle(0, 29, 128U, 1U);
+    draw_dino();
     if ((obstacles_cleared & 1U) == 0U) {
         rectangle(obstacle_x, 20, 5U, 9U);
         rectangle(obstacle_x - 2, 22, 2U, 4U);
     } else {
+        int16_t wing_y = ((run_tick & 4U) != 0U) ? 21 : 16;
         rectangle(obstacle_x, 18, 8U, 3U); /* Low bird: duck under it. */
-        pixel(obstacle_x + 2, 17);
-        pixel(obstacle_x + 5, 16);
+        rectangle(obstacle_x + 2, wing_y, 3U, 2U);
     }
     if (coin_active != 0U) {
         /* Five-pixel diamond at y=12..16. */
@@ -304,21 +459,13 @@ static void draw_game(void)
         pixel(coin_x + 3, 15);
         pixel(coin_x + 2, 16);
     }
+    draw_coin_reward();
     pixel(1, 2);
     pixel(3, 4);
     pixel(1, 4);
     pixel(3, 2);
-    draw_digit(coin_multiplier, 5);
-    for (n = 0U; n < 4U; ++n) {
-        draw_digit((uint8_t)(number % 10U), 121 - (int16_t)n * 5);
-        number /= 10U;
-    }
-    if (game_over != 0U) {
-        for (n = 0U; n < 8U; ++n) {
-            pixel(60 + n, 10 + n);
-            pixel(67 - n, 10 + n);
-        }
-    }
+    draw_glyph((char)('0' + coin_multiplier), 5, 2);
+    draw_number(score, 106, 2);
     if (game_paused != 0U) {
         rectangle(59, 10, 3U, 12U);
         rectangle(66, 10, 3U, 12U);
@@ -338,6 +485,12 @@ static void reset_game(void)
     game_over = 0U;
     game_paused = 0U;
     duck_pose = 0U;
+    pause_cooldown = 0U;
+    jump_buffer = 0U;
+    run_tick = 0U;
+    landing_frames = 0U;
+    reward_frames = 0U;
+    reward_points = 0U;
 }
 
 static uint8_t pressed(uint32_t port, uint32_t pin)
@@ -354,6 +507,13 @@ static void update_game(uint8_t jump, uint8_t duck, uint8_t restart, uint8_t pau
     last_jump = jump;
     last_restart = restart;
     last_pause = pause;
+    if (game_started == 0U) {
+        if ((jump_edge != 0U) || (restart_edge != 0U)) {
+            game_started = 1U;
+            reset_game();
+        }
+        return;
+    }
     if (restart_edge != 0U) {
         reset_game();
         return;
@@ -370,9 +530,26 @@ static void update_game(uint8_t jump, uint8_t duck, uint8_t restart, uint8_t pau
     if (game_over != 0U) {
         return;
     }
+
+    ++run_tick;
+    if (landing_frames != 0U) {
+        --landing_frames;
+    }
+    if (reward_frames != 0U) {
+        --reward_frames;
+    }
     duck_pose = duck;
-    if ((jump_edge != 0U) && (jump_y == 0) && (duck == 0U)) {
+    if (duck != 0U) {
+        jump_buffer = 0U;
+    } else if (jump_edge != 0U) {
+        jump_buffer = JUMP_BUFFER_FRAMES;
+    }
+    if ((jump_buffer != 0U) && (jump_y == 0)) {
         jump_velocity = 11;
+        jump_buffer = 0U;
+        landing_frames = 0U;
+    } else if (jump_buffer != 0U) {
+        --jump_buffer;
     }
     /* Ducking in mid-air cancels the ascent and starts a fast drop. */
     if ((duck != 0U) && (jump_y > 0) && (jump_velocity > -10)) {
@@ -384,6 +561,7 @@ static void update_game(uint8_t jump, uint8_t duck, uint8_t restart, uint8_t pau
         if (next <= 0) {
             jump_y = 0;
             jump_velocity = 0;
+            landing_frames = LANDING_FRAMES;
         } else {
             jump_y = next;
         }
@@ -412,7 +590,16 @@ static void update_game(uint8_t jump, uint8_t duck, uint8_t restart, uint8_t pau
     if ((coin_active != 0U) && (game_over == 0U)) {
         if ((coin_x < 25) && (coin_x + 5 > 12) && (jump_y >= 6)) {
             score += coin_multiplier;
+            if (score > SCORE_LIMIT) {
+                score = SCORE_LIMIT;
+            }
+            if (score > best_score) {
+                best_score = score;
+            }
             coin_active = 0U;
+            coin_spark_x = coin_x + 2;
+            reward_frames = REWARD_FRAMES;
+            reward_points = coin_multiplier;
             if (coin_multiplier < 8U) {
                 coin_multiplier <<= 1;
             }
@@ -473,6 +660,7 @@ int main(void)
     last_mode_switch_ms = uptime_ms;
 
     for (;;) {
+        uint32_t frame_started_ms = uptime_ms;
         uint8_t jump = pressed(GPIOB, KEY_JUMP_PIN);
         uint8_t duck = pressed(GPIOC, KEY_DUCK_PIN);
         uint8_t restart = pressed(GPIOC, KEY_RESTART_PIN);
@@ -491,6 +679,8 @@ int main(void)
                 gpio_bit_reset(GPIOB, LED_ERROR_PIN);
             }
         }
-        delay_ms(15U); /* Shorter frame dwell; display transfers still take time. */
+        while ((uint32_t)(uptime_ms - frame_started_ms) < FRAME_INTERVAL_MS) {
+            __WFI();
+        }
     }
 }
